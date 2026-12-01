@@ -33,15 +33,17 @@ RUN update-ca-certificates
 RUN groupadd -r app && useradd -r -g app -d /app -s /usr/sbin/nologin app
 
 WORKDIR /app
-RUN chown app:app /app
+RUN chown root:root /app && chmod 0755 /app \
+    && install -d -o root -g root -m 0755 /app/bin \
+    && install -d -o app -g app -m 0700 /tmp/fb2converter
 
 COPY ./scripts/*.sh /
 RUN chmod +x /*.sh
 
-COPY --from=convert_downloader --chown=app:app /root/fb2converter/kindlegen /app/bin/
-COPY --from=convert_downloader --chown=app:app /root/fb2converter/fb2c /app/bin/
+COPY --from=convert_downloader --chown=root:root --chmod=0555 /root/fb2converter/kindlegen /app/bin/
+COPY --from=convert_downloader --chown=root:root --chmod=0555 /root/fb2converter/fb2c /app/bin/
 
-COPY --from=builder /app/target/release/fb2converter_server /usr/local/bin
+COPY --from=builder --chown=root:root --chmod=0555 /app/target/release/fb2converter_server /usr/local/bin/
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -f http://localhost:8080/health || exit 1
