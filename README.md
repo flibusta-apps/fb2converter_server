@@ -24,7 +24,8 @@ HTTP API that converts FB2 files to `epub`/`mobi` via the external [`fb2c`](http
 - `FB2C_TIMEOUT_SECS` (default: `120`) — kills the `fb2c` subprocess past this many seconds.
 - `MAX_CONCURRENT_CONVERSIONS` (default: `4`) — bounds concurrent `fb2c` processes; excess requests get `503`.
 - `MAX_OUTPUT_BYTES` (default: `200MB`) — cap on converted file size.
-- `CLEANUP_MAX_AGE_SECS` (default: `3600`) — the `/tmp` cleanup sweep only removes entries older than this.
+- `JOBS_DIR` (default: `/tmp/fb2converter`) — private job storage. If the path already exists, it must belong to the service user and have permissions `0700`.
+- `CLEANUP_MAX_AGE_SECS` (default: `3600`) — only marked, inactive job directories older than this are removed. Unmarked directories and legacy loose `.fb2` files are left alone.
 
 ## The `fb2c` dependency
 

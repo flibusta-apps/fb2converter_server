@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 fn get_env(env: &'static str) -> Result<String, String> {
@@ -23,6 +24,24 @@ fn get_env_positive_u64_or(env: &'static str, default: u64) -> Result<u64, Strin
         return Err(format!("The {} env variable must be greater than 0", env));
     }
     Ok(v)
+}
+
+fn prepare_jobs_dir(path: &Path) -> Result<PathBuf, String> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("Cannot create JOBS_DIR: {e}"))?;
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|e| format!("Cannot stat JOBS_DIR: {e}"))?;
+    // SAFETY: geteuid has no preconditions and does not take pointers.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("JOBS_DIR must be a directory owned by the service user with mode 0700".into());
+    }
+    path.canonicalize()
+        .map_err(|e| format!("Cannot resolve JOBS_DIR: {e}"))
 }
 
 pub struct Config {
@@ -86,11 +105,8 @@ impl Config {
             );
         }
 
-        let jobs_dir = PathBuf::from(std::env::var("JOBS_DIR").unwrap_or_else(|_| "/tmp".into()));
-        std::fs::create_dir_all(&jobs_dir).map_err(|e| format!("Cannot create JOBS_DIR: {e}"))?;
-        let jobs_dir = jobs_dir
-            .canonicalize()
-            .map_err(|e| format!("Cannot resolve JOBS_DIR: {e}"))?;
+        let jobs_dir = std::env::var_os("JOBS_DIR").unwrap_or_else(|| "/tmp/fb2converter".into());
+        let jobs_dir = prepare_jobs_dir(Path::new(&jobs_dir))?;
         let mut fb2c_bin =
             PathBuf::from(std::env::var("FB2C_BIN").unwrap_or_else(|_| "/app/bin/fb2c".into()));
         if fb2c_bin.is_relative() && fb2c_bin.as_os_str().as_encoded_bytes().contains(&b'/') {

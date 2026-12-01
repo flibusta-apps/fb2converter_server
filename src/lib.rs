@@ -13,13 +13,16 @@ use axum_prometheus::PrometheusMetricLayer;
 use config::Config;
 use futures_util::StreamExt;
 use std::{
-    path::PathBuf,
+    fs::TryLockError,
+    io::{self, ErrorKind},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path as FsPath, PathBuf},
     process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    fs::{create_dir_all, read_dir, remove_dir_all, remove_file, File},
+    fs::{create_dir, read_dir, remove_dir_all, symlink_metadata, File},
     io::{AsyncReadExt, AsyncWriteExt, BufWriter},
     process::Command,
     sync::Semaphore,
@@ -35,6 +38,8 @@ const ALLOWED_FORMATS: [&str; 2] = ["epub", "mobi"];
 
 /// Maximum number of bytes of `fb2c` stderr that are captured and logged.
 const STDERR_CAP: usize = 8 * 1024;
+
+const JOB_MARKER: &str = ".fb2converter-job";
 
 fn idle_timeout_stream(
     mut reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
@@ -70,27 +75,46 @@ fn idle_timeout_stream(
     })
 }
 
-async fn disk_watchdog(root: &std::path::Path, limit: u64) {
-    loop {
-        let mut pending = vec![root.to_path_buf()];
-        let mut total = 0u64;
-        while let Some(path) = pending.pop() {
-            let Ok(mut entries) = read_dir(path).await else {
-                return;
+async fn scan_disk_usage(root: &FsPath, limit: u64) -> io::Result<bool> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    while let Some(path) = pending.pop() {
+        let mut entries = match read_dir(path).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) if e.kind() == ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
             };
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let Ok(meta) = tokio::fs::symlink_metadata(entry.path()).await else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    pending.push(entry.path());
-                } else {
-                    total = total.saturating_add(meta.len());
-                }
+            let meta = match symlink_metadata(entry.path()).await {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
                 if total > limit {
-                    return;
+                    return Ok(true);
                 }
             }
+        }
+    }
+    Ok(false)
+}
+
+async fn disk_watchdog(root: &FsPath, limit: u64) {
+    loop {
+        match scan_disk_usage(root, limit).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => warn!(?root, %error, "Failed to scan job disk usage"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -117,20 +141,9 @@ pub fn normalize_format(s: &str) -> Option<&'static str> {
     ALLOWED_FORMATS.iter().find(|f| **f == lower).copied()
 }
 
-/// Pure decision logic for the cleanup cron: should the jobs-dir entry named
-/// `name` (a `{uuid}` directory or legacy `{uuid}.fb2` file created by this
-/// service) be deleted, given how long ago it was last modified?
-///
-/// Entries that don't parse as a UUID (optionally followed by `.fb2`) are
-/// never touched, regardless of age.
+/// Name and age gate; cleanup must also verify the job marker and acquire its lock.
 pub fn should_cleanup(name: &str, elapsed_secs: u64, max_age_secs: u64) -> bool {
-    let candidate = name.strip_suffix(".fb2").unwrap_or(name);
-
-    if uuid::Uuid::parse_str(candidate).is_err() {
-        return false;
-    }
-
-    elapsed_secs > max_age_secs
+    elapsed_secs > max_age_secs && uuid::Uuid::parse_str(name).is_ok()
 }
 
 /// Removes stale job entries. Entries that vanish concurrently are skipped;
@@ -146,7 +159,7 @@ pub async fn remove_temp_files(
         let file_name = child.file_name();
         let name = file_name.to_string_lossy();
 
-        let metadata = match child.metadata().await {
+        let metadata = match symlink_metadata(child.path()).await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -160,17 +173,42 @@ pub async fn remove_temp_files(
             Err(_) => 0,
         };
 
-        if !should_cleanup(&name, elapsed_secs, config.cleanup_max_age_secs) {
+        if !metadata.is_dir() || !should_cleanup(&name, elapsed_secs, config.cleanup_max_age_secs) {
             continue;
         }
 
-        let res = if metadata.is_dir() {
-            remove_dir_all(child.path()).await
-        } else {
-            remove_file(child.path()).await
+        let marker_path = child.path().join(JOB_MARKER);
+        let marker = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&marker_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                error!(?marker_path, %e, "Cleanup: failed to open job marker");
+                continue;
+            }
         };
+        match marker.metadata() {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                error!(?marker_path, %e, "Cleanup: failed to stat job marker");
+                continue;
+            }
+        }
+        match marker.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => continue,
+            Err(TryLockError::Error(e)) => {
+                error!(?marker_path, %e, "Cleanup: failed to lock job marker");
+                continue;
+            }
+        }
 
-        match res {
+        match remove_dir_all(child.path()).await {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => error!("Cleanup: failed to remove {:?}: {:?}", child.path(), e),
@@ -194,18 +232,31 @@ fn kill_group(pgid: i32) {
 
 /// RAII guard for a conversion job: on drop (any exit path, including the
 /// handler future being cancelled) it kills the fb2c process group if one is
-/// registered and removes the whole job directory — unless `disarm()` was
-/// called, in which case the caller takes over directory removal.
+/// registered and removes the whole job directory. The locked ownership marker
+/// tracks the active job UUID even across processes sharing the jobs directory.
 struct JobGuard {
-    dir: Option<PathBuf>,
+    dir: PathBuf,
+    marker: Option<std::fs::File>,
     pgid: Option<i32>,
     stderr_task: Option<tokio::task::JoinHandle<String>>,
 }
 
 impl JobGuard {
-    fn disarm(mut self) -> PathBuf {
-        self.pgid = None;
-        self.dir.take().expect("JobGuard already disarmed")
+    fn create(dir: PathBuf) -> io::Result<Self> {
+        std::fs::create_dir(&dir)?;
+        let mut guard = Self {
+            dir,
+            marker: None,
+            pgid: None,
+            stderr_task: None,
+        };
+        let pending = guard.dir.join(".creating-marker");
+        let marker = std::fs::File::create_new(&pending)?;
+        marker.lock()?;
+        // Publish only after locking, so cleanup can never observe an unlocked active job.
+        std::fs::rename(&pending, guard.dir.join(JOB_MARKER))?;
+        guard.marker = Some(marker);
+        Ok(guard)
     }
 }
 
@@ -222,18 +273,18 @@ impl Drop for JobGuard {
         if let Some(pgid) = self.pgid.take() {
             kill_group(pgid);
         }
-        if let Some(path) = self.dir.take() {
-            // Handler may be dropped outside a runtime in odd cases; fall
-            // back to a blocking removal then.
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) => {
-                    h.spawn(async move {
-                        let _ = tokio::fs::remove_dir_all(path).await;
-                    });
-                }
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(path);
-                }
+        let path = std::mem::take(&mut self.dir);
+        let marker = self.marker.take();
+        // Keep the marker locked through removal. Outside the runtime use blocking I/O.
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(async move {
+                    let _ = remove_dir_all(path).await;
+                    drop(marker);
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(path);
             }
         }
     }
@@ -361,20 +412,20 @@ async fn convert_file(
     let tmp_dir = job_dir.join("tmp");
     let input_path = job_dir.join(format!("{prefix}.fb2"));
 
-    if let Err(err) = create_dir_all(&output_dir).await {
-        error!("Failed to create job directory: {:?}", err);
-        count("error", fmt);
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    let mut guard = JobGuard {
-        dir: Some(job_dir.clone()),
-        pgid: None,
-        stderr_task: None,
+    let mut guard = match JobGuard::create(job_dir.clone()) {
+        Ok(guard) => guard,
+        Err(err) => {
+            error!("Failed to create job directory: {:?}", err);
+            count("error", fmt);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
-    if let Err(err) = create_dir_all(&tmp_dir).await {
-        error!("Failed to create job tmp directory: {:?}", err);
-        count("error", fmt);
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    for dir in [&output_dir, &tmp_dir] {
+        if let Err(err) = create_dir(dir).await {
+            error!(?dir, %err, "Failed to create job subdirectory");
+            count("error", fmt);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
 
     match tokio::time::timeout(
@@ -568,10 +619,7 @@ async fn convert_file(
 
     // The open file handle stays valid after unlinking, so the whole job
     // directory can be removed right away.
-    let job_dir_owned = guard.disarm();
-    tokio::spawn(async move {
-        let _ = remove_dir_all(&job_dir_owned).await;
-    });
+    drop(guard);
 
     count("success", fmt);
 
@@ -664,6 +712,56 @@ mod tests {
     }
     use super::*;
 
+    #[tokio::test]
+    async fn cleanup_only_removes_stale_marked_inactive_jobs() {
+        let jobs_dir = std::env::temp_dir().join(format!("fb2c-cleanup-{}", uuid::Uuid::new_v4()));
+        let config = Config {
+            api_key: String::new(),
+            sentry_dsn: None,
+            fb2c_bin: PathBuf::new(),
+            jobs_dir: jobs_dir.clone(),
+            max_body_bytes: 0,
+            body_read_timeout_secs: 1,
+            fb2c_timeout_secs: 1,
+            max_concurrent_conversions: 1,
+            queue_wait_secs: 1,
+            max_output_bytes: 0,
+            job_max_disk_bytes: 1,
+            body_idle_timeout_secs: 1,
+            cleanup_max_age_secs: 60,
+        };
+        let active_dir = jobs_dir.join(uuid::Uuid::new_v4().to_string());
+        let stale_dir = jobs_dir.join(uuid::Uuid::new_v4().to_string());
+        let unmarked_dir = jobs_dir.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&jobs_dir).unwrap();
+        let active = JobGuard::create(active_dir.clone()).unwrap();
+        std::fs::create_dir(&stale_dir).unwrap();
+        std::fs::File::create(stale_dir.join(JOB_MARKER)).unwrap();
+        std::fs::create_dir(&unmarked_dir).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for dir in [&active_dir, &stale_dir, &unmarked_dir] {
+            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+        }
+
+        assert_eq!(remove_temp_files(&config).await.unwrap(), 1);
+        assert!(active_dir.is_dir());
+        assert!(unmarked_dir.is_dir());
+        assert!(!stale_dir.exists());
+
+        drop(active);
+        remove_dir_all(jobs_dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_scan_distinguishes_missing_directory_from_scan_error() {
+        let path = std::env::temp_dir().join(format!("fb2c-scan-{}", uuid::Uuid::new_v4()));
+        assert!(!scan_disk_usage(&path, 0).await.unwrap());
+        std::fs::File::create(&path).unwrap();
+        let result = scan_disk_usage(&path, 0).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotADirectory);
+    }
+
     #[test]
     fn normalize_format_accepts_known_formats_case_insensitively() {
         assert_eq!(normalize_format("epub"), Some("epub"));
@@ -690,9 +788,9 @@ mod tests {
     }
 
     #[test]
-    fn should_cleanup_deletes_old_uuid_fb2_files() {
+    fn should_cleanup_skips_legacy_uuid_fb2_files() {
         let name = format!("{}.fb2", uuid::Uuid::new_v4());
-        assert!(should_cleanup(&name, 7200, 3600));
+        assert!(!should_cleanup(&name, 7200, 3600));
     }
 
     #[test]
