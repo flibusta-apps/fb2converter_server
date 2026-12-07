@@ -24,7 +24,7 @@ futures-util = "0.3.31"
 
 axum = { version = "0.8.1" }
 axum-prometheus = "0.10.1"
-metrics = "0.24"
+metrics = "0.25"
 
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"]}
